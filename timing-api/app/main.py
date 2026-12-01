@@ -12,8 +12,8 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import db, schemas, services
-from .db import Punch, RaceConfig, Station, StationOffset
+from . import db, handovers, schemas, services
+from .db import DnfRegistration, Punch, RaceConfig, Station, StationOffset
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -81,6 +81,9 @@ def setup_race(
         raise HTTPException(status_code=400, detail="站名必须唯一")
 
     # 全量重置
+    session.query(db.HandoverItem).delete()
+    session.query(db.Handover).delete()
+    session.query(DnfRegistration).delete()
     session.query(Punch).delete()
     session.query(StationOffset).delete()
     session.query(Station).delete()
@@ -207,6 +210,8 @@ def _store_punch(session: Session, p: schemas.PunchRequest, received: int) -> Pu
     )
     session.add(row)
     session.flush()
+    # 上一站补进名单外选手 -> 最新签收单立即失效（名单内重复打卡不影响）
+    handovers.invalidate_after_punch(session, row)
     return row
 
 
@@ -247,6 +252,146 @@ def report_batch(
             )
         )
     return schemas.BatchAccepted(accepted=len(stored), punches=stored)
+
+
+# ---------------------------------------------------------------------------
+# 收台签收（相邻两站人员交接）
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/admin/dnf",
+    response_model=schemas.DnfResponse,
+    status_code=201,
+    tags=["收台签收"],
+)
+def register_dnf(
+    payload: schemas.DnfRequest,
+    session: Session = Depends(get_session),
+) -> schemas.DnfResponse:
+    """裁判登记某选手在本段（前往 ``station`` 的一段）退赛。
+
+    同一 (选手, 本站) 重复登记幂等，返回已存在记录并置 ``already_registered``。
+    签收时若本站无该选手打卡，则以退赛记录作为核清依据。
+    """
+    require_race(session)
+    station = get_station_or_404(session, payload.station)
+    existing = session.scalar(
+        select(DnfRegistration).where(
+            DnfRegistration.bib == payload.bib,
+            DnfRegistration.station_id == station.id,
+        )
+    )
+    if existing is not None:
+        return schemas.DnfResponse(
+            id=existing.id,
+            station=station.name,
+            bib=existing.bib,
+            registered_ms=existing.registered_ms,
+            note=existing.note,
+            already_registered=True,
+        )
+    row = DnfRegistration(
+        bib=payload.bib,
+        station_id=station.id,
+        registered_ms=services.now_ms(),
+        note=payload.note,
+    )
+    session.add(row)
+    session.flush()
+    return schemas.DnfResponse(
+        id=row.id,
+        station=station.name,
+        bib=row.bib,
+        registered_ms=row.registered_ms,
+        note=row.note,
+    )
+
+
+@app.post(
+    "/handovers",
+    response_model=schemas.HandoverResponse,
+    status_code=201,
+    tags=["收台签收"],
+    responses={409: {"description": "有待核号码，签收退回"}},
+)
+def create_handover(
+    payload: schemas.HandoverRequest,
+    session: Session = Depends(get_session),
+) -> schemas.HandoverResponse:
+    """本站发起收台签收：按上一站去重名单逐人核对交接。
+
+    核对只认生效时刻（``effective_ms``）之前已入库的记录：本站有卡记
+    ``arrived``（本站卡先到也算），否则有本段退赛登记记 ``dnf``，其余
+    列为 ``pending``。有人待核即退回（HTTP 409）并列出号码，退回单据留档；
+    全部核清才签成，并作废旧的签成单。
+    """
+    require_race(session)
+    try:
+        handovers.station_pair(session, payload.station)
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未知站点: {payload.station}",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    handover = handovers.create_handover(session, payload.station)
+    result = handovers.handover_to_schema(session, handover)
+    if handover.status == "rejected":
+        # get_session 的依赖在异常时回滚会丢掉留档，因此先提交再抛错
+        session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "存在待核号码，签收退回；待两站补传或裁判登记退赛后重签",
+                "handover_id": handover.id,
+                "pending_bibs": result.pending_bibs,
+            },
+        )
+    return result
+
+
+@app.get(
+    "/handovers/{handover_id}",
+    response_model=schemas.HandoverResponse,
+    tags=["收台签收"],
+)
+def get_handover(
+    handover_id: int,
+    session: Session = Depends(get_session),
+) -> schemas.HandoverResponse:
+    """凭单号查询签收当时每人的到站 / 退赛快照（旧单与失效单同样可查）。"""
+    require_race(session)
+    handover = handovers.get_handover(session, handover_id)
+    if handover is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"签收单不存在: {handover_id}",
+        )
+    return handovers.handover_to_schema(session, handover)
+
+
+@app.get(
+    "/handovers",
+    response_model=list[schemas.HandoverResponse],
+    tags=["收台签收"],
+)
+def list_handovers(
+    station: str | None = Query(None, description="只看某站的签收单，缺省为全部站点"),
+    session: Session = Depends(get_session),
+) -> list[schemas.HandoverResponse]:
+    """签收单一览（按单号倒序），用于志愿者按最新名单重签。"""
+    require_race(session)
+    try:
+        rows = handovers.list_handovers(session, station)
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未知站点: {station}",
+        )
+    return [handovers.handover_to_schema(session, row) for row in rows]
 
 
 # ---------------------------------------------------------------------------

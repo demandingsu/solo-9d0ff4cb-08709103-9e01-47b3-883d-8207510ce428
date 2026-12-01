@@ -20,6 +20,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     create_engine,
     event,
@@ -93,6 +94,89 @@ class Punch(Base):
     local_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
     # 服务端收到打卡的主钟毫秒，用于审计与演示
     received_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class DnfRegistration(Base):
+    """裁判登记：某选手在本段（上一站 -> 本站）退赛。
+
+    同一 (选手, 本站) 只保留一条，重复登记幂等。签收时作为该选手已核清
+    的依据之一（退赛），与"本站有打卡"（到站）二选一。
+    """
+
+    __tablename__ = "dnf_registrations"
+    __table_args__ = (
+        UniqueConstraint("bib", "station_id", name="uq_dnf_bib_station"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bib: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # 退赛发生在前往该站的本段，由该站在收台时核对
+    station_id: Mapped[int] = mapped_column(
+        ForeignKey("stations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    registered_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Handover(Base):
+    """收台签收单：本站志愿者按上一站名单核对相邻两站人员交接。
+
+    ``status``:
+      - ``signed``  签成生效；
+      - ``rejected`` 有人待核被退回，单据留档并列出待核号码；
+      - ``invalidated`` 上一站后来补进名单外的选手，旧单立即失效（旧单仍可查）。
+    每个本站始终只有最新一张 signed 单；新单签成或上一站补人都会改变状态。
+    """
+
+    __tablename__ = "handovers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    station_id: Mapped[int] = mapped_column(
+        ForeignKey("stations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    prev_station_id: Mapped[int] = mapped_column(
+        ForeignKey("stations.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    # 生效时刻：只核对该时刻之前已入库的打卡（同毫秒不计，边界可复现）
+    effective_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 签收时上一站按选手号去重后的名单
+    roster_bibs: Mapped[str] = mapped_column(Text, nullable=False)
+    pending_bibs: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    invalidated_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    invalidate_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    items: Mapped[list["HandoverItem"]] = relationship(
+        back_populates="handover",
+        cascade="all, delete-orphan",
+        order_by="HandoverItem.id",
+    )
+
+
+class HandoverItem(Base):
+    """签收单中每名选手在签收时刻的核对结果快照（到站 / 退赛 / 待核）。"""
+
+    __tablename__ = "handover_items"
+    __table_args__ = (
+        UniqueConstraint("handover_id", "bib", name="uq_handover_item_bib"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    handover_id: Mapped[int] = mapped_column(
+        ForeignKey("handovers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    bib: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # arrived / dnf / pending
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    # arrived 时所依据的本站打卡（签收时本站最早入库的一笔）
+    arrival_punch_id: Mapped[int | None] = mapped_column(
+        ForeignKey("punches.id", ondelete="SET NULL"), nullable=True
+    )
+    arrival_received_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    dnf_registered_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    handover: Mapped[Handover] = relationship(back_populates="items")
 
 
 def make_engine(db_path: str | None = None):

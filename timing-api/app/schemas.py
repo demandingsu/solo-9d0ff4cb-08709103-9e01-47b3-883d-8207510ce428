@@ -107,3 +107,51 @@ class RawPunchesResponse(BaseModel):
 class BatchAccepted(BaseModel):
     accepted: int
     punches: list[StoredPunch]
+
+
+# ---------------------------------------------------------------------------
+# 收台签收（相邻两站人员交接）
+# ---------------------------------------------------------------------------
+
+
+class DnfRequest(BaseModel):
+    station: str = Field(..., min_length=1, max_length=64, description="本站站名（退赛发生在前往本站的本段）")
+    bib: str = Field(..., min_length=1, max_length=32)
+    note: str | None = Field(None, max_length=500)
+
+
+class DnfResponse(BaseModel):
+    id: int
+    station: str
+    bib: str
+    registered_ms: int
+    note: str | None = None
+    already_registered: bool = Field(
+        False, description="True 表示此前已登记过，本次为幂等重复提交"
+    )
+
+
+class HandoverRequest(BaseModel):
+    station: str = Field(..., min_length=1, max_length=64, description="本站站名")
+
+
+class HandoverItemResponse(BaseModel):
+    bib: str
+    outcome: str = Field(..., description="arrived 到站 / dnf 本段退赛 / pending 待核")
+    arrival_punch_id: int | None = None
+    arrival_received_ms: int | None = None
+    dnf_registered_ms: int | None = None
+
+
+class HandoverResponse(BaseModel):
+    handover_id: int
+    station: str
+    prev_station: str
+    status: str = Field(..., description="signed / rejected / invalidated")
+    effective_ms: int
+    created_ms: int
+    roster_bibs: list[str] = Field(default_factory=list, description="签收时上一站去重名单")
+    pending_bibs: list[str] = Field(default_factory=list)
+    invalidated_ms: int | None = None
+    invalidate_reason: str | None = None
+    items: list[HandoverItemResponse] = Field(default_factory=list)
